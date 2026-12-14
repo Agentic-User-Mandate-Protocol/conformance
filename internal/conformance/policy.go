@@ -2,15 +2,17 @@ package conformance
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
 
 var commitmentActions = map[string]bool{
-	"accept_deal":                true,
-	"complete_checkout":          true,
-	"place_order":                true,
-	"create_ap2_payment_mandate": true,
+	"accept_deal":                 true,
+	"complete_checkout":           true,
+	"create_ap2_checkout_mandate": true,
+	"place_order":                 true,
+	"create_ap2_payment_mandate":  true,
 }
 
 type semanticResult struct {
@@ -82,8 +84,8 @@ func evaluateAction(mandate map[string]any, action map[string]any, now time.Time
 		escalationPaths = append(escalationPaths, "$.authority.prohibited_actions")
 	}
 
-	evaluateAmount(mandate, action, &deniedReasons, &deniedPaths)
-	evaluateDisclosures(mandate, action, &deniedReasons, &deniedPaths)
+	evaluateAmount(mandate, action, context, now, &deniedReasons, &deniedPaths)
+	evaluateDisclosures(mandate, action, context, &deniedReasons, &deniedPaths)
 	evaluateEscalation(mandate, action, context, &escalationReasons, &escalationPaths)
 
 	decision := "allowed"
@@ -129,7 +131,7 @@ func hasObjectiveBound(mandate map[string]any) bool {
 		len(stringSlice(purpose["excluded_counterparties"])) > 0
 }
 
-func evaluateAmount(mandate map[string]any, action map[string]any, deniedReasons *[]string, deniedPaths *[]string) {
+func evaluateAmount(mandate map[string]any, action map[string]any, context map[string]any, now time.Time, deniedReasons *[]string, deniedPaths *[]string) {
 	amountRaw, ok := action["amount"].(map[string]any)
 	if !ok {
 		return
@@ -141,45 +143,131 @@ func evaluateAmount(mandate map[string]any, action map[string]any, deniedReasons
 		*deniedPaths = append(*deniedPaths, "$.authority.budget")
 		return
 	}
-
-	if getString(amountRaw, "currency") != getString(budgetRaw, "currency") {
-		*deniedReasons = append(*deniedReasons, "hard_constraint_violation", "currency_mismatch")
-		*deniedPaths = append(*deniedPaths, "$.authority.budget.currency")
+	deny := func(reason string, path string) {
+		*deniedReasons = append(*deniedReasons, "hard_constraint_violation", reason)
+		*deniedPaths = append(*deniedPaths, path)
 	}
 
-	totalMinor, hasTotal := getFloat(amountRaw, "total_minor")
-	maxTotalMinor, hasMaxTotal := getFloat(budgetRaw, "max_total_minor")
-	if hasTotal && hasMaxTotal && totalMinor > maxTotalMinor {
-		*deniedReasons = append(*deniedReasons, "hard_constraint_violation", "price_above_budget")
-		*deniedPaths = append(*deniedPaths, "$.authority.budget.max_total_minor")
+	currency := getString(budgetRaw, "currency")
+	if getString(amountRaw, "currency") != currency {
+		deny("currency_mismatch", "$.authority.budget.currency")
 	}
 
-	itemMinor, hasItem := getFloat(amountRaw, "item_minor")
-	maxItemMinor, hasMaxItem := getFloat(budgetRaw, "max_item_minor")
-	if hasItem && hasMaxItem && itemMinor > maxItemMinor {
-		*deniedReasons = append(*deniedReasons, "hard_constraint_violation", "price_above_budget")
-		*deniedPaths = append(*deniedPaths, "$.authority.budget.max_item_minor")
+	// The checked total cannot be lower than its own item and shipping parts.
+	total := math.Max(minor(amountRaw, "total_minor"), minor(amountRaw, "item_minor")+minor(amountRaw, "shipping_minor"))
+	maxTotal, hasMaxTotal := getFloat(budgetRaw, "max_total_minor")
+	if hasMaxTotal && total > maxTotal {
+		deny("price_above_budget", "$.authority.budget.max_total_minor")
+	}
+
+	for _, check := range [][3]string{
+		{"item_minor", "max_item_minor", "item_above_budget"},
+		{"shipping_minor", "max_shipping_minor", "shipping_above_budget"},
+	} {
+		value, hasValue := getFloat(amountRaw, check[0])
+		limit, hasLimit := getFloat(budgetRaw, check[1])
+		if hasValue && hasLimit && value > limit {
+			deny(check[2], "$.authority.budget."+check[1])
+		}
+	}
+
+	resetInterval := getString(budgetRaw, "reset_interval")
+	if resetInterval == "" {
+		return
+	}
+	anchor, err := parseDateTime(getString(mandate, "issued_at"))
+	if err != nil {
+		deny("schema_invalid", "$.issued_at")
+		return
+	}
+	start, bounded := intervalStart(anchor, resetInterval, now)
+	spent := 0.0
+	history, _ := context["spending_history"].([]any)
+	for index, raw := range history {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		at, err := parseDateTime(getString(entry, "at"))
+		if err != nil {
+			deny("schema_invalid", fmt.Sprintf("$.context.spending_history[%d].at", index))
+			continue
+		}
+		if bounded && at.Before(start) {
+			continue
+		}
+		if getString(entry, "currency") != currency {
+			deny("currency_mismatch", fmt.Sprintf("$.context.spending_history[%d].currency", index))
+			continue
+		}
+		spent += minor(entry, "total_minor")
+	}
+	if hasMaxTotal && total <= maxTotal && spent+total > maxTotal {
+		deny("interval_budget_exceeded", "$.authority.budget.reset_interval")
 	}
 }
 
-func evaluateDisclosures(mandate map[string]any, action map[string]any, deniedReasons *[]string, deniedPaths *[]string) {
+var intervalDays = map[string]int{"daily": 1, "weekly": 7, "biweekly": 14}
+var intervalMonths = map[string]int{"monthly": 1, "quarterly": 3, "annually": 12}
+
+// intervalStart returns the start of the budget interval containing now.
+// bounded is false when the interval is the whole mandate lifetime.
+func intervalStart(anchor time.Time, resetInterval string, now time.Time) (time.Time, bool) {
+	if resetInterval == "never" {
+		return time.Time{}, false
+	}
+	if !now.After(anchor) {
+		return anchor, true
+	}
+	if days, ok := intervalDays[resetInterval]; ok {
+		step := time.Duration(days) * 24 * time.Hour
+		return anchor.Add(now.Sub(anchor) / step * step), true
+	}
+	step := intervalMonths[resetInterval]
+	months := (now.Year()-anchor.Year())*12 + int(now.Month()) - int(anchor.Month())
+	months -= months % step
+	start := addMonths(anchor, months)
+	if start.After(now) {
+		start = addMonths(anchor, months-step)
+	}
+	return start, true
+}
+
+func addMonths(value time.Time, months int) time.Time {
+	first := time.Date(value.Year(), value.Month()+time.Month(months), 1, value.Hour(), value.Minute(), value.Second(), value.Nanosecond(), time.UTC)
+	lastDay := first.AddDate(0, 1, -1).Day()
+	day := value.Day()
+	if day > lastDay {
+		day = lastDay
+	}
+	return first.AddDate(0, 0, day-1)
+}
+
+func minor(m map[string]any, key string) float64 {
+	value, _ := getFloat(m, key)
+	return value
+}
+
+func evaluateDisclosures(mandate map[string]any, action map[string]any, context map[string]any, deniedReasons *[]string, deniedPaths *[]string) {
 	disclosures, ok := action["disclosures"].([]any)
 	if !ok || len(disclosures) == 0 {
 		return
 	}
 
 	policy := getObj(mandate, "disclosure")
-	allowed := map[string]bool{}
-	for _, raw := range disclosureRules(policy["allowed"]) {
-		allowed[getString(raw, "field")] = true
-	}
-	prohibited := map[string]bool{}
-	for _, raw := range disclosureRules(policy["prohibited"]) {
-		prohibited[getString(raw, "field")] = true
-	}
 	defaultPolicy := getString(policy, "default")
 	if defaultPolicy == "" {
 		defaultPolicy = "deny"
+	}
+	counterparty := getString(action, "counterparty")
+	conditions := stringSet(context["conditions"])
+	matches := func(key string, field string) bool {
+		for _, rule := range disclosureRules(policy[key]) {
+			if ruleApplies(rule, field, counterparty, conditions, key == "prohibited") {
+				return true
+			}
+		}
+		return false
 	}
 
 	for index, raw := range disclosures {
@@ -188,12 +276,30 @@ func evaluateDisclosures(mandate map[string]any, action map[string]any, deniedRe
 			continue
 		}
 		field := getString(disclosure, "field")
-		shouldDeny := prohibited[field] || isProtectedField(mandate, field) || (defaultPolicy == "deny" && !allowed[field])
+		shouldDeny := matches("prohibited", field) || isProtectedField(mandate, field) || (defaultPolicy == "deny" && !matches("allowed", field))
 		if shouldDeny {
 			*deniedReasons = append(*deniedReasons, "disclosure_denied")
 			*deniedPaths = append(*deniedPaths, fmt.Sprintf("$.proposed_action.disclosures[%d].field", index))
 		}
 	}
+}
+
+// ruleApplies reports whether a disclosure rule covers this field, recipient and situation.
+func ruleApplies(rule map[string]any, field string, counterparty string, conditions map[string]bool, prohibit bool) bool {
+	if getString(rule, "field") != field {
+		return false
+	}
+	scope := getString(rule, "counterparty_scope")
+	// A scoped prohibition also covers an action that names no recipient.
+	if scope != "" && scope != "*" && scope != counterparty && !(prohibit && counterparty == "") {
+		return false
+	}
+	for _, condition := range stringSlice(rule["required_conditions"]) {
+		if !conditions[condition] {
+			return false
+		}
+	}
+	return true
 }
 
 func disclosureRules(value any) []map[string]any {

@@ -13,10 +13,14 @@ The current v0.1 suite covers:
 - JSON Schema validation for mandates, profiles, and action evaluation payloads.
 - Mandate lifecycle checks for active, inactive, and expired mandates.
 - Policy evaluation for budget, currency, authority scope, disclosure, and
-  escalation decisions.
+  escalation decisions, including separate total, item and shipping caps,
+  interval budgets with spending history, and recipient-scoped disclosure
+  rules.
 - MCP metadata and tool annotation bridge checks.
 - A2A Agent Card, extension activation, and message metadata bridge checks.
 - UCP/AP2 reference boundary checks that prevent full private mandate leakage.
+- AP2 0.2 handoff checks: Checkout and Payment Mandate types, required claims,
+  and AP2-only constraint types.
 - Evidence event schema checks and runtime evidence semantics for mandate
   matching, retention, and private-field leakage.
 
@@ -40,7 +44,7 @@ Expected result:
 
 ```text
 AUMP v0.1 conformance v0.1.0 (spec 0.1.0)
-29/29 passed
+56/56 passed
 ```
 
 ## Report Formats
