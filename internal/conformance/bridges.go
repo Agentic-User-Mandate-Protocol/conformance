@@ -27,6 +27,8 @@ func validateBridge(payload map[string]any, bridgeType string) (bool, []string) 
 		return validateA2AMessage(payload)
 	case "ucp_reference":
 		return validateUCPReference(payload)
+	case "ap2_mandates":
+		return validateAP2Mandates(payload)
 	default:
 		return false, []string{fmt.Sprintf("unknown bridge_type %q", bridgeType)}
 	}
@@ -227,4 +229,99 @@ func splitExtensionHeader(value string) map[string]bool {
 		}
 	}
 	return result
+}
+
+const ap2Version = "0.2"
+
+type ap2MandateRule struct {
+	claims          []string
+	constraintTypes map[string]bool
+	requiredType    string
+}
+
+// ap2MandateRules lists the AP2 0.2 mandate types: required claims, allowed
+// constraint types and the constraint type AP2 requires in an open mandate.
+var ap2MandateRules = map[string]ap2MandateRule{
+	"mandate.checkout.1": {claims: []string{"checkout_jwt", "checkout_hash"}},
+	"mandate.payment.1":  {claims: []string{"transaction_id", "payee", "payment_amount", "payment_instrument"}},
+	"mandate.checkout.open.1": {
+		claims:          []string{"constraints", "cnf"},
+		constraintTypes: map[string]bool{"checkout.allowed_merchants": true, "checkout.line_items": true},
+		requiredType:    "checkout.line_items",
+	},
+	"mandate.payment.open.1": {
+		claims: []string{"constraints", "cnf"},
+		constraintTypes: map[string]bool{
+			"payment.agent_recurrence":            true,
+			"payment.allowed_payees":              true,
+			"payment.allowed_payment_instruments": true,
+			"payment.allowed_pisps":               true,
+			"payment.amount_range":                true,
+			"payment.budget":                      true,
+			"payment.execution_date":              true,
+			"payment.reference":                   true,
+		},
+		requiredType: "payment.reference",
+	},
+}
+
+func validateAP2Mandates(payload map[string]any) (bool, []string) {
+	errors := []string{}
+	aump, ok := payload["aump"].(map[string]any)
+	if !ok {
+		return false, []string{"missing aump reference object"}
+	}
+	if _, exists := aump["mandate"]; exists {
+		errors = append(errors, "AP2 handoff must not embed full private AUMP mandate")
+	}
+	for _, field := range []string{"mandate_id", "mandate_hash", "version"} {
+		if getString(aump, field) == "" {
+			errors = append(errors, "missing aump."+field)
+		}
+	}
+	if getString(payload, "ap2_version") != ap2Version {
+		errors = append(errors, "ap2_version must be "+ap2Version)
+	}
+	mandates, ok := payload["mandates"].([]any)
+	if !ok || len(mandates) == 0 {
+		return false, append(errors, "mandates must be a non-empty array")
+	}
+
+	for index, raw := range mandates {
+		label := fmt.Sprintf("mandates[%d]", index)
+		mandate, ok := raw.(map[string]any)
+		if !ok {
+			errors = append(errors, label+" must be an object")
+			continue
+		}
+		rule, known := ap2MandateRules[getString(mandate, "vct")]
+		if !known {
+			errors = append(errors, label+" has no AP2 "+ap2Version+" vct")
+			continue
+		}
+		for _, claim := range rule.claims {
+			if _, exists := mandate[claim]; !exists {
+				errors = append(errors, label+" missing "+claim)
+			}
+		}
+		if _, exists := mandate["aump"]; exists {
+			errors = append(errors, label+" must not carry an aump claim")
+		}
+		if rule.requiredType == "" {
+			continue
+		}
+		constraints, _ := mandate["constraints"].([]any)
+		hasRequired := false
+		for _, item := range constraints {
+			kind := getString(obj(item), "type")
+			if !rule.constraintTypes[kind] {
+				errors = append(errors, fmt.Sprintf("%s constraint %q is not an AP2 %s type", label, kind, ap2Version))
+			}
+			hasRequired = hasRequired || kind == rule.requiredType
+		}
+		if !hasRequired {
+			errors = append(errors, label+" missing "+rule.requiredType+" constraint")
+		}
+	}
+	return len(errors) == 0, errors
 }
